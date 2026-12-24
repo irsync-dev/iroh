@@ -1094,6 +1094,7 @@ impl EndpointInner {
             transports_network_change,
             direct_addr_done_rx,
             call_notify_quic_network_change: None,
+            reports_without_relay: 0,
         };
         // Initialize addresses
         #[cfg(not(wasm_browser))]
@@ -1483,6 +1484,10 @@ struct Actor {
     /// until the gateway appears. Once it does, we notify immediately.
     /// After 5s total we notify anyway even without a gateway.
     call_notify_quic_network_change: Option<PendingNetworkChangeNotify>,
+    /// How many reports in a row found no home relay while the network was up.
+    ///
+    /// Sets how soon the next report runs: see [`relay_retry_delay`].
+    reports_without_relay: u32,
 }
 
 impl Actor {
@@ -1558,10 +1563,12 @@ impl Actor {
                 report = net_report_watcher.updated() => {
                     match report {
                         Ok((report, _)) => {
+                            let found_relay = self.sock.my_relay().is_some()
+                                || report.as_ref().is_some_and(|r| r.preferred_relay.is_some());
                             self.handle_net_report_report(report);
                             #[cfg(not(wasm_browser))]
                             {
-                                self.periodic_re_stun_timer = new_re_stun_timer(true);
+                                self.periodic_re_stun_timer = self.next_re_stun_timer(found_relay);
                             }
                         }
                         Err(_) => {
@@ -1641,6 +1648,31 @@ impl Actor {
                     trace!("tick: else");
                 }
             }
+        }
+    }
+
+    /// The timer for the next report, after one that did or did not find a home relay.
+    ///
+    /// Without a home relay nobody can reach this endpoint through a relay, so a report
+    /// that finds none while the network is up, as when every relay misses the probe
+    /// timeout on a busy machine or a slow link, is followed by another after about
+    /// 2, 4, 8 and 16 s, before the usual 20 to 26 s. With no usable network the
+    /// usual timer stays: a network change starts a report anyway.
+    #[cfg(not(wasm_browser))]
+    fn next_re_stun_timer(&mut self, found_relay: bool) -> time::Interval {
+        if found_relay || self.sock.relay_map.is_empty() || !self.has_usable_network() {
+            self.reports_without_relay = 0;
+            return new_re_stun_timer(true);
+        }
+        let retry = relay_retry_delay(self.reports_without_relay);
+        self.reports_without_relay = self.reports_without_relay.saturating_add(1);
+        match retry {
+            Some(d) => {
+                debug!("no home relay: next report in {d:?}");
+                let period = new_re_stun_timer(true).period();
+                time::interval_at(time::Instant::now() + d, period)
+            }
+            None => new_re_stun_timer(true),
         }
     }
 
@@ -2027,6 +2059,21 @@ fn find_flags(state: &netmon::State, ip: IpAddr) -> Option<Ipv6AddrFlags> {
     } else {
         None
     }
+}
+
+/// How long to wait before the next report after `attempt` reports in a row
+/// (counting from 0) found no home relay: 2, 4, 8 and 16 s, each up to half again as
+/// long at random so endpoints that miss together don't retry together. `None` from
+/// then on: the usual 20 to 26 s apply.
+fn relay_retry_delay(attempt: u32) -> Option<Duration> {
+    const FIRST: Duration = Duration::from_secs(2);
+    const RETRIES: u32 = 4;
+    if attempt >= RETRIES {
+        return None;
+    }
+    let base = FIRST * 2u32.pow(attempt);
+    let mut rng = rand::rng();
+    Some(rng.random_range(base..=base + base / 2))
 }
 
 fn new_re_stun_timer(initial_delay: bool) -> time::Interval {

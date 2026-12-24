@@ -2234,6 +2234,46 @@ mod tests {
         Ok(())
     }
 
+    /// An endpoint whose relay misses the first net report's probes finds it within
+    /// seconds, not after the usual 20 to 26 s until the next report.
+    #[tokio::test(flavor = "multi_thread")]
+    #[traced_test]
+    async fn endpoint_online_after_relay_misses_first_report() -> Result {
+        // The relay runs on a thread of its own, so the test can stall it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let (relay_map, _relay_url, guard) = run_relay_server().await.unwrap();
+                tx.send((relay_map, tokio::runtime::Handle::current()))
+                    .unwrap();
+                let _ = stopped.await;
+                drop(guard);
+            });
+        });
+        let (relay_map, relay_rt) = rx.recv().anyerr()?;
+
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        // Longer than the probes' 3 s timeout: the first report finds no relay.
+        relay_rt.spawn(async { std::thread::sleep(Duration::from_secs(4)) });
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), ep.online())
+            .await
+            .anyerr()?;
+        info!("online after {:?}", start.elapsed());
+        ep.close().await;
+        drop(stop);
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn endpoint_connect_close() -> Result {
