@@ -1,5 +1,6 @@
 use std::{
     fmt,
+    future::Future,
     io::{self, IoSliceMut},
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     num::NonZeroUsize,
@@ -1275,7 +1276,18 @@ impl noq::UdpSender for Sender {
         };
         let this = self.project();
 
-        match this.sender.poll_send(cx, &network_path, &transmit) {
+        // Send outside tokio's cooperative budget. This runs in noq's
+        // connection task, which on a busy receiver uses up its budget on
+        // the datagrams it reads. Past that, tokio answers the socket's
+        // `writable()` with `Pending` though the socket has room, and the
+        // `Pending` arm below drops the transmit: noq counts the packet as
+        // lost and shrinks the congestion window, for a loss the network
+        // never had. A send never waits here, so it gives up no fairness.
+        let mut sender = this.sender;
+        let send = tokio::task::unconstrained(std::future::poll_fn(|cx| {
+            sender.as_mut().poll_send(cx, &network_path, &transmit)
+        }));
+        match std::pin::pin!(send).poll(cx) {
             Poll::Ready(Ok(())) => {
                 trace!(
                     dst = %network_path,
