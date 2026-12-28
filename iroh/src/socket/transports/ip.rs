@@ -257,6 +257,7 @@ impl IpTransport {
         let sender = self.socket.clone().create_sender();
         IpSender {
             config: self.config,
+            socket: self.socket.clone(),
             sender,
             metrics: self.metrics.clone(),
         }
@@ -289,6 +290,8 @@ impl IpNetworkChangeSender {
 #[pin_project]
 pub(super) struct IpSender {
     config: Config,
+    /// The socket `sender` sends on.
+    socket: Arc<UdpSocket>,
     #[pin]
     sender: UdpSender,
     metrics: Arc<SocketMetrics>,
@@ -299,8 +302,13 @@ impl IpSender {
         self.sender.max_transmit_segments()
     }
 
+    /// Whether this socket is the one to send from `src` to `dst`.
+    ///
+    /// Not while it is closed: a socket bound to an address the machine no longer has fails
+    /// to rebind after a network change. Another socket, such as the one bound to the
+    /// unspecified address, may still reach `dst`.
     pub(super) fn is_valid_send_addr(&self, src: Option<IpAddr>, dst: &SocketAddr) -> bool {
-        self.config.is_valid_send_addr(src, *dst)
+        self.config.is_valid_send_addr(src, *dst) && !self.socket.is_closed()
     }
 
     pub(super) fn is_valid_default_addr(&self, src: Option<IpAddr>, dst: &SocketAddr) -> bool {
@@ -487,6 +495,8 @@ impl IpTransports {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
 
     #[tokio::test]
@@ -551,6 +561,39 @@ mod tests {
 
             assert_eq!(transports.default_v6_index, Some(2));
         }
+        Ok(())
+    }
+
+    /// A socket whose address is gone cannot be rebound and stays closed. What it would
+    /// have sent must leave from the next socket that fits.
+    #[tokio::test]
+    async fn test_closed_socket_is_not_selected() -> n0_error::Result {
+        let config = |ip: Ipv4Addr, prefix_len, is_default| Config::V4 {
+            ip_net: Ipv4Net::new(ip, prefix_len).unwrap(),
+            port: 0,
+            is_required: true,
+            is_default,
+        };
+        let configs = [
+            config(Ipv4Addr::LOCALHOST, 8, false),
+            config(Ipv4Addr::UNSPECIFIED, 0, true),
+        ];
+        let transports = IpTransports::bind(configs.into_iter(), &EndpointMetrics::default())?;
+        let mut sender = transports.create_sender();
+        let dst = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let mut selected = |src| {
+            sender
+                .v4_iter_mut()
+                .find(|s| s.is_valid_send_addr(src, &dst))
+                .map(|s| s.config.prefix_len())
+        };
+        let own = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(selected(None), Some(8));
+        assert_eq!(selected(own), Some(8));
+
+        transports.v4[0].socket.close().await;
+        assert_eq!(selected(None), Some(0));
+        assert_eq!(selected(own), Some(0));
         Ok(())
     }
 }
