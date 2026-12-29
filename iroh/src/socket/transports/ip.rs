@@ -3,8 +3,8 @@ use std::{
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     num::NonZeroUsize,
     pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
 };
 
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -21,6 +21,8 @@ pub(crate) struct IpTransport {
     config: Config,
     socket: Arc<UdpSocket>,
     local_addr: Watchable<SocketAddr>,
+    /// Who to wake once a closed socket is bound again.
+    rebound: Arc<Mutex<Option<Waker>>>,
     metrics: Arc<SocketMetrics>,
 }
 
@@ -85,6 +87,11 @@ impl Config {
             Self::V4 { is_default, .. } => *is_default,
             Self::V6 { is_default, .. } => *is_default,
         }
+    }
+
+    /// Is this bound to the unspecified address, not to one of the machine's.
+    fn is_unspecified(&self) -> bool {
+        SocketAddr::from(*self).ip().is_unspecified()
     }
 
     /// Is this required to bind.
@@ -184,6 +191,7 @@ impl IpTransport {
             config,
             socket: Arc::new(socket),
             local_addr,
+            rebound: Default::default(),
             metrics,
         })
     }
@@ -202,6 +210,9 @@ impl IpTransport {
             recv_infos.len(),
             "non matching bufs & recv_infos"
         );
+        if self.wait_while_closed(cx) {
+            return Poll::Pending;
+        }
         match self.socket.poll_recv_noq(cx, bufs, metas) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(n)) => {
@@ -230,6 +241,20 @@ impl IpTransport {
         }
     }
 
+    /// Whether there is nothing to read until the socket is bound again; wakes the task then.
+    ///
+    /// Only for a socket bound to one address, which stays closed while the machine does not
+    /// have that address. Reading from it fails, and logs, each time any transport is polled.
+    /// A socket bound to the unspecified address may recover by being read from.
+    fn wait_while_closed(&self, cx: &Context<'_>) -> bool {
+        if self.config.is_unspecified() || !self.socket.is_closed() {
+            return false;
+        }
+        *self.rebound.lock().expect("poisoned") = Some(cx.waker().clone());
+        // It may have been bound again before the waker was in place.
+        self.socket.is_closed()
+    }
+
     pub(super) fn local_addr_watch(&self) -> n0_watcher::Direct<SocketAddr> {
         self.local_addr.watch()
     }
@@ -248,8 +273,10 @@ impl IpTransport {
 
     pub(super) fn create_network_change_sender(&self) -> IpNetworkChangeSender {
         IpNetworkChangeSender {
+            config: self.config,
             socket: self.socket.clone(),
             local_addr: self.local_addr.clone(),
+            rebound: self.rebound.clone(),
         }
     }
 
@@ -266,14 +293,29 @@ impl IpTransport {
 
 #[derive(Debug)]
 pub(super) struct IpNetworkChangeSender {
+    config: Config,
     socket: Arc<UdpSocket>,
     local_addr: Watchable<SocketAddr>,
+    rebound: Arc<Mutex<Option<Waker>>>,
 }
 
 impl IpNetworkChangeSender {
     pub(super) fn rebind(&self) -> io::Result<()> {
         let old_addr = self.local_addr.get();
-        self.socket.rebind()?;
+        if let Err(err) = self.socket.rebind() {
+            // The machine no longer has this address, and the socket was optional.
+            if err.kind() == io::ErrorKind::AddrNotAvailable
+                && !self.config.is_required()
+                && !self.config.is_unspecified()
+            {
+                debug!("not rebound, {old_addr} is gone");
+                return Ok(());
+            }
+            return Err(err);
+        }
+        if let Some(waker) = self.rebound.lock().expect("poisoned").take() {
+            waker.wake();
+        }
         let addr = self.socket.local_addr()?;
         self.local_addr.set(addr).ok();
         trace!("rebound from {} to {}", old_addr, addr);
@@ -594,6 +636,60 @@ mod tests {
         transports.v4[0].socket.close().await;
         assert_eq!(selected(None), Some(0));
         assert_eq!(selected(own), Some(0));
+        Ok(())
+    }
+
+    /// Counts how often the task that receives is woken.
+    #[derive(Default)]
+    struct CountingWaker(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Reading from a socket whose address is gone waits, rather than failing each time
+    /// another transport has something to read. Once the socket is bound again, the task
+    /// that receives is woken and gets its datagrams.
+    #[tokio::test]
+    async fn test_recv_waits_while_closed() -> n0_error::Result {
+        let config = Config::V4 {
+            ip_net: Ipv4Net::new(Ipv4Addr::LOCALHOST, 8).unwrap(),
+            port: 0,
+            is_required: false,
+            is_default: false,
+        };
+        let mut transport = IpTransport::bind(config, Default::default())?;
+        let recv = |transport: &mut IpTransport, cx: &mut Context<'_>| {
+            let mut buf = [0u8; 64];
+            let mut bufs = [io::IoSliceMut::new(&mut buf)];
+            let mut metas = [noq_udp::RecvMeta::default()];
+            let from = RecvInfo::from_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into());
+            transport.poll_recv(cx, &mut bufs, &mut metas, &mut [from])
+        };
+
+        transport.socket.close().await;
+        let count = Arc::new(CountingWaker::default());
+        let waker = count.clone().into();
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..3 {
+            let polled = recv(&mut transport, &mut cx);
+            assert!(polled.is_pending(), "{polled:?}");
+        }
+        assert_eq!(count.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        transport.create_network_change_sender().rebind()?;
+        assert!(count.0.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        peer.send_to(b"hi", transport.socket.local_addr()?)?;
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            std::future::poll_fn(|cx| recv(&mut transport, cx)),
+        )
+        .await
+        .expect("nothing received after the rebind")?;
+        assert_eq!(got, 1);
         Ok(())
     }
 }
