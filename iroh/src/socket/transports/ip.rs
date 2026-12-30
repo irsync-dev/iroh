@@ -176,9 +176,26 @@ impl From<Config> for SocketAddr {
 
 impl IpTransport {
     pub(crate) fn bind(config: Config, metrics: Arc<SocketMetrics>) -> io::Result<Self> {
-        let addr: SocketAddr = config.into();
+        Self::bind_with(config, None, metrics)
+    }
+
+    /// Binds to `shared_port` instead of the configured port, if there is one.
+    ///
+    /// Other sockets of this endpoint may then be bound to that port too, each on an address
+    /// of its own. The port must come from [`free_port`].
+    fn bind_with(
+        config: Config,
+        shared_port: Option<u16>,
+        metrics: Arc<SocketMetrics>,
+    ) -> io::Result<Self> {
+        let mut addr: SocketAddr = config.into();
+        let mut opts = netwatch::BindOptions::new();
+        if let Some(port) = shared_port {
+            addr.set_port(port);
+            opts = opts.configure_socket(|socket, _family| allow_shared_port(&socket));
+        }
         debug!(?addr, "binding");
-        let socket = netwatch::UdpSocket::bind_full(addr).inspect_err(|err| {
+        let socket = netwatch::UdpSocket::bind_with(addr, opts).inspect_err(|err| {
             debug!(%addr, "failed to bind: {err:#}");
         })?;
         let local_addr = socket.local_addr()?;
@@ -289,6 +306,37 @@ impl IpTransport {
             metrics: self.metrics.clone(),
         }
     }
+}
+
+/// Lets sockets of this endpoint be bound to one port, on different addresses.
+///
+/// Windows allows that as it is, and there this option would let any program take the port.
+fn allow_shared_port(socket: &netwatch::SocketRef<'_>) -> io::Result<()> {
+    #[cfg(unix)]
+    socket2::SockRef::from(socket).set_reuse_address(true)?;
+    #[cfg(not(unix))]
+    let _ = socket;
+    Ok(())
+}
+
+/// Returns the port of `addr`, or a random one if that is 0, once it is known to be free.
+///
+/// A socket with [`allow_shared_port`] does not notice when another program that allows the
+/// same has the port already. A plain socket does, so this binds one for a moment.
+fn free_port(addr: SocketAddr) -> io::Result<u16> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.bind(&addr.into())?;
+    let bound = socket.local_addr()?.as_socket();
+    bound
+        .map(|addr| addr.port())
+        .ok_or_else(|| io::Error::other("bound to something else than an IP address"))
 }
 
 #[derive(Debug)]
@@ -471,10 +519,54 @@ impl IpTransports {
         self.v4.iter().chain(self.v6.iter())
     }
 
+    /// Binds a socket for each of `configs`.
+    ///
+    /// A socket for one address that asks for any port gets the port of the socket bound to
+    /// the unspecified address, if there is one. The peer then sees the same address and
+    /// port whichever of the two a datagram leaves from. That matters during the handshake:
+    /// the first datagrams have no source address and may leave from the unspecified socket,
+    /// the later ones have one and leave from the socket bound to it. The peer drops them
+    /// if the port changes.
     pub(super) fn bind(
         configs: impl Iterator<Item = Config>,
         metrics: &EndpointMetrics,
     ) -> io::Result<Self> {
+        let configs: Vec<Config> = configs.collect();
+        let wants_shared_port =
+            |config: &Config| !config.is_unspecified() && SocketAddr::from(*config).port() == 0;
+        // The port to share, for IPv4 and IPv6.
+        let shared_port = |is_ipv4: bool| -> Option<u16> {
+            let mut family = configs.iter().filter(|c| c.is_ipv4() == is_ipv4);
+            let unspecified = family.clone().find(|c| c.is_unspecified())?;
+            if !family.any(wants_shared_port) {
+                return None;
+            }
+            // On an error, binding the socket itself fails too, and reports it.
+            free_port((*unspecified).into()).ok()
+        };
+        let shared_v4 = shared_port(true);
+        let shared_v6 = shared_port(false);
+        let bind = |config: Config| {
+            let port = if config.is_ipv4() {
+                shared_v4
+            } else {
+                shared_v6
+            };
+            let port = port.filter(|_| config.is_unspecified() || wants_shared_port(&config));
+            match IpTransport::bind_with(config, port, metrics.socket.clone()) {
+                // Another program has this port on this one address.
+                Err(err)
+                    if err.kind() == io::ErrorKind::AddrInUse
+                        && port.is_some()
+                        && config.is_required()
+                        && !config.is_unspecified() =>
+                {
+                    IpTransport::bind(config, metrics.socket.clone())
+                }
+                res => res,
+            }
+        };
+
         let mut has_v4_default = false;
         let mut ip_v4 = Vec::new();
 
@@ -482,7 +574,7 @@ impl IpTransports {
         let mut ip_v6 = Vec::new();
 
         for config in configs {
-            match IpTransport::bind(config, metrics.socket.clone()) {
+            match bind(config) {
                 Ok(transport) => {
                     if config.is_ipv4() {
                         if config.is_default() {
@@ -647,6 +739,41 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    /// The peer must see one port whichever socket a datagram leaves from: a connection
+    /// starts on the unspecified socket when no other one is in the peer's network, and moves
+    /// to the bound one as soon as the local address is known. The port must also survive
+    /// the rebind after a network change.
+    #[tokio::test]
+    async fn test_bound_socket_shares_the_unspecified_port() -> n0_error::Result {
+        let config = |ip: Ipv4Addr, prefix_len, is_default| Config::V4 {
+            ip_net: Ipv4Net::new(ip, prefix_len).unwrap(),
+            port: 0,
+            is_required: !ip.is_loopback(),
+            is_default,
+        };
+        // The order they are given in must not matter.
+        let bound = config(Ipv4Addr::LOCALHOST, 32, false);
+        let unspecified = config(Ipv4Addr::UNSPECIFIED, 0, true);
+        for configs in [[bound, unspecified], [unspecified, bound]] {
+            let transports = IpTransports::bind(configs.into_iter(), &EndpointMetrics::default())?;
+            let ports = || -> Vec<u16> {
+                let addr = |t: &IpTransport| t.socket.local_addr().unwrap().port();
+                transports.iter().map(addr).collect()
+            };
+            let port = ports()[0];
+            assert_eq!(ports(), [port, port]);
+            for _ in 0..2 {
+                for transport in transports.iter() {
+                    transport.create_network_change_sender().rebind()?;
+                }
+                assert_eq!(ports(), [port, port]);
+            }
+            // Nobody else gets the port by accident.
+            assert!(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_err());
+        }
+        Ok(())
     }
 
     /// Reading from a socket whose address is gone waits, rather than failing each time

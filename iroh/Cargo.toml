@@ -75,6 +75,7 @@ axum = { version = "0.8", optional = true }
 # non-wasm-in-browser dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 portmapper = { version = "0.20.2", optional = true, default-features = false }
+socket2 = "0.6"
 noq = { version = "1.7.0", default-features = false, features = ["runtime-tokio", "rustls"] }
 tokio = { version = "1", features = [
     "io-util",
